@@ -1,0 +1,90 @@
+# Kafka (KRaft) + a Flink 2.3 session cluster + an article generator + the SQL that runs
+# EMBED_IN_BATCHES. Start everything with: docker compose up --build -d
+x-flink-properties: &flink-properties
+  FLINK_PROPERTIES: |
+    jobmanager.rpc.address: jobmanager
+    rest.address: jobmanager
+    taskmanager.numberOfTaskSlots: 2
+    parallelism.default: 1
+    execution.checkpointing.interval: 10 s
+
+services:
+  kafka:
+    image: apache/kafka:4.2.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  generator:
+    build: demo/generator
+    image: flink-ptf-embed-example-generator:latest
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      EDITS_PER_SECOND: ${EDITS_PER_SECOND:-20}
+    healthcheck:
+      # Healthy once the topic has been created.
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 2s
+      retries: 30
+
+  jobmanager:
+    build:
+      context: .
+      dockerfile: demo/Dockerfile
+    image: flink-ptf-embed-example:latest
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      <<: *flink-properties
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8081/overview"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  taskmanager:
+    image: flink-ptf-embed-example:latest
+    depends_on:
+      jobmanager:
+        condition: service_healthy
+    command: taskmanager
+    environment:
+      <<: *flink-properties
+      # Leave EMBEDDER_URL empty to use the built-in fake embedder (no network, no key).
+      EMBEDDER_URL: ${EMBEDDER_URL:-}
+      EMBEDDER_MODEL: ${EMBEDDER_MODEL:-}
+      EMBEDDER_API_KEY: ${EMBEDDER_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  sql-client:
+    image: flink-ptf-embed-example:latest
+    depends_on:
+      jobmanager:
+        condition: service_healthy
+      taskmanager:
+        condition: service_started
+      generator:
+        condition: service_healthy
+    command: bin/sql-client.sh -f /opt/sql/embed-in-batches.sql
+    environment:
+      <<: *flink-properties
+    restart: "no"
